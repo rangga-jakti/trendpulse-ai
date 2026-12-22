@@ -3,10 +3,16 @@ TrendPulse AI - Machine Learning Forecasting Service
 Uses Prophet for time-series trend prediction
 """
 import logging
-import numpy as np
-import pandas as pd
+import math
 from datetime import datetime, timedelta
+
 from django.utils import timezone
+
+# numpy, pandas, prophet, and scikit-learn are imported lazily inside
+# the methods that need them. Importing them at module level made
+# every Django process (including tests and management commands) pay
+# the ML stack startup cost, and made the app unusable on machines
+# where the heavy wheels are not installed.
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +34,8 @@ class ProphetForecaster:
             logger.warning(f"Not enough data for {topic.keyword}: {data_points.count()} points")
             return self._simple_forecast(topic, forecast_days)
         
+        import pandas as pd
+
         # Prepare DataFrame for Prophet
         df = pd.DataFrame([
             {'ds': dp.timestamp, 'y': dp.interest_value}
@@ -43,6 +51,7 @@ class ProphetForecaster:
             return self._simple_forecast(topic, forecast_days)
         
         try:
+            import numpy as np
             from prophet import Prophet
             
             model = Prophet(
@@ -135,35 +144,48 @@ class ProphetForecaster:
             return self._simple_forecast(topic, forecast_days)
     
     def _simple_forecast(self, topic, forecast_days=30):
-        """Fallback: simple linear regression forecast"""
+        """Fallback: least squares linear forecast.
+
+        Uses the newest 30 data points. The previous version took
+        the oldest 30 (``[:30]`` on ascending order), so topics with
+        a long history were forecast from stale data. The fit itself
+        is plain arithmetic, no scikit-learn needed.
+        """
         from apps.ml_engine.models import MLPrediction
-        from sklearn.linear_model import LinearRegression
-        
-        data_points = list(topic.data_points.order_by('timestamp')[:30])
-        
+
+        data_points = list(
+            topic.data_points.order_by('-timestamp')[:30]
+        )[::-1]
+
         if not data_points:
-            # No data at all - create placeholder
             return self._placeholder_forecast(topic, forecast_days)
-        
-        values = [dp.interest_value for dp in data_points]
-        X = np.arange(len(values)).reshape(-1, 1)
-        y = np.array(values)
-        
-        model = LinearRegression()
-        model.fit(X, y)
-        
-        # Forecast
-        future_X = np.arange(len(values), len(values) + forecast_days).reshape(-1, 1)
-        predictions = model.predict(future_X)
-        
-        start_date = datetime.now() + timedelta(days=1)
+
+        values = [float(dp.interest_value) for dp in data_points]
+        n = len(values)
+        mean_x = (n - 1) / 2
+        mean_y = sum(values) / n
+        denominator = sum((i - mean_x) ** 2 for i in range(n))
+        slope = (
+            sum((i - mean_x) * (v - mean_y) for i, v in enumerate(values))
+            / denominator
+            if denominator
+            else 0.0
+        )
+        intercept = mean_y - slope * mean_x
+
+        if n > 1:
+            variance = sum((v - mean_y) ** 2 for v in values) / n
+            std = math.sqrt(variance)
+        else:
+            std = 5.0
+
+        start_date = timezone.now() + timedelta(days=1)
         forecast_7d = []
         forecast_30d = []
-        
-        for i, pred in enumerate(predictions):
+
+        for i in range(forecast_days):
             date = (start_date + timedelta(days=i)).strftime('%Y-%m-%d')
-            value = max(0.0, min(100.0, float(pred)))
-            std = np.std(values) if len(values) > 1 else 5.0
+            value = max(0.0, min(100.0, intercept + slope * (n + i)))
             point = {
                 'date': date,
                 'value': value,
@@ -173,33 +195,42 @@ class ProphetForecaster:
             forecast_30d.append(point)
             if i < 7:
                 forecast_7d.append(point)
-        
-        slope = model.coef_[0]
+
         if slope > 0.5:
             direction = 'rising'
         elif slope < -0.5:
             direction = 'declining'
         else:
             direction = 'stable'
-        
+
+        mae = (
+            sum(
+                abs(intercept + slope * i - v)
+                for i, v in enumerate(values)
+            )
+            / n
+        )
+
         return MLPrediction.objects.create(
             topic=topic,
             forecast_7d=forecast_7d,
             forecast_30d=forecast_30d,
-            predicted_peak=max([p['value'] for p in forecast_30d]) if forecast_30d else topic.current_interest,
+            predicted_peak=max(p['value'] for p in forecast_30d)
+            if forecast_30d
+            else topic.current_interest,
             trend_direction=direction,
             confidence_score=0.6,
             model_type='linear_regression',
-            training_data_points=len(data_points),
-            mae=float(np.mean(np.abs(model.predict(X) - y))),
+            training_data_points=n,
+            mae=float(mae),
         )
-    
+
     def _placeholder_forecast(self, topic, forecast_days=30):
         """Create a placeholder prediction when no data is available"""
         from apps.ml_engine.models import MLPrediction
         
         base_value = topic.current_interest or 50.0
-        start_date = datetime.now() + timedelta(days=1)
+        start_date = timezone.now() + timedelta(days=1)
         
         forecast_7d = []
         forecast_30d = []

@@ -9,6 +9,38 @@ from django.conf import settings
 logger = logging.getLogger(__name__)
 
 
+def parse_llm_json(content):
+    """Parse a JSON object out of an LLM response.
+
+    Handles plain JSON, fenced code blocks, and prose around the
+    object. Returns None when nothing parseable is found. The old
+    inline parsing broke on a fence without a language tag followed
+    by trailing text, and on any leading explanation.
+    """
+    if not content:
+        return None
+    text = content.strip()
+    if text.startswith('```'):
+        text = text[3:]
+        if text[:4].lower() == 'json':
+            text = text[4:]
+        if '```' in text:
+            text = text.split('```', 1)[0]
+        text = text.strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find('{')
+        end = text.rfind('}')
+        if start == -1 or end <= start:
+            return None
+        try:
+            data = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            return None
+    return data if isinstance(data, dict) else None
+
+
 class LLMService:
     """Service for interacting with LLM APIs (Groq/OpenAI compatible)"""
     
@@ -122,34 +154,28 @@ Berikan analisis dalam format JSON berikut (HANYA JSON, tanpa penjelasan lain):
         if not result:
             return None
         
-        try:
-            # Parse JSON response
-            content = result['content'].strip()
-            # Remove any markdown code blocks if present
-            if content.startswith('```'):
-                content = content.split('```')[1]
-                if content.startswith('json'):
-                    content = content[4:]
-            
-            data = json.loads(content)
+        data = parse_llm_json(result['content'])
+        if data is not None:
             data['tokens_used'] = result['tokens']
             data['model_used'] = result['model']
             return data
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse LLM response as JSON: {e}\nContent: {result['content'][:200]}")
-            # Return a structured response from raw text
-            return {
-                'why_trending': result['content'][:500],
-                'potential_impact': 'Analisis tidak tersedia saat ini.',
-                'target_audience': 'Umum',
-                'predicted_longevity': 'days',
-                'overall_sentiment': 'neutral',
-                'key_drivers': [],
-                'risks': [],
-                'opportunities': [],
-                'tokens_used': result['tokens'],
-                'model_used': result['model'],
-            }
+        logger.error(
+            'Failed to parse LLM response as JSON. Content: %s',
+            result['content'][:200],
+        )
+        # Return a structured response from the raw text.
+        return {
+            'why_trending': result['content'][:500],
+            'potential_impact': 'Analisis tidak tersedia saat ini.',
+            'target_audience': 'Umum',
+            'predicted_longevity': 'days',
+            'overall_sentiment': 'neutral',
+            'key_drivers': [],
+            'risks': [],
+            'opportunities': [],
+            'tokens_used': result['tokens'],
+            'model_used': result['model'],
+        }
     
     def generate_content_ideas(self, topic, insight_data=None):
         """Generate content ideas for multiple platforms"""
@@ -219,17 +245,11 @@ Buat MASING-MASING 2 ide untuk setiap platform."""
         if not result:
             return {}
         
-        try:
-            content = result['content'].strip()
-            if content.startswith('```'):
-                content = content.split('```')[1]
-                if content.startswith('json'):
-                    content = content[4:]
-            
-            return json.loads(content)
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse content ideas JSON: {e}")
+        data = parse_llm_json(result['content'])
+        if data is None:
+            logger.error('Failed to parse content ideas JSON')
             return {}
+        return data
     
     def generate_quick_summary(self, topic):
         """Generate a quick 2-3 sentence summary for dashboard cards"""
