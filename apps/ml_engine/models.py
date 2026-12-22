@@ -1,6 +1,5 @@
 from django.db import models
 from django.utils import timezone
-import json
 
 
 class MLPrediction(models.Model):
@@ -48,9 +47,10 @@ class MLPrediction(models.Model):
     @property
     def forecast_7d_chart_data(self):
         """Format 7d forecast for Chart.js"""
+        points = [p for p in (self.forecast_7d or []) if isinstance(p, dict)]
         return {
-            'labels': [p['date'] for p in self.forecast_7d],
-            'values': [p['value'] for p in self.forecast_7d],
-            'lower': [p.get('lower', 0) for p in self.forecast_7d],
-            'upper': [p.get('upper', 100) for p in self.forecast_7d],
+            'labels': [p.get('date', '') for p in points],
+            'values': [p.get('value', 0) for p in points],
+            'lower': [p.get('lower', 0) for p in points],
+            'upper': [p.get('upper', 100) for p in points],
         }
