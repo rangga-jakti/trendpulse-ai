@@ -44,23 +44,33 @@ class TrendTopic(models.Model):
         ordering = ['-current_interest', '-last_updated']
         verbose_name = 'Topik Tren'
         verbose_name_plural = 'Topik-Topik Tren'
+        indexes = [
+            # Dashboard and API list active topics by interest.
+            models.Index(
+                fields=['is_active', '-current_interest'],
+                name='trend_active_interest_idx',
+            ),
+            models.Index(
+                fields=['is_active', 'is_breaking', '-growth_rate'],
+                name='trend_breaking_idx',
+            ),
+        ]
     
     def __str__(self):
         return self.keyword
     
     @property
     def virality_score(self):
-        try:
-            return self.virality_scores.latest('calculated_at').score
-        except Exception:
-            return 0.0
-    
+        # Views that list many topics annotate latest_virality_score
+        # instead of calling this per row (one query per topic).
+        if hasattr(self, 'latest_virality_score'):
+            return self.latest_virality_score or 0.0
+        latest = self.virality_scores.order_by('-calculated_at', '-id').first()
+        return latest.score if latest else 0.0
+
     @property
     def latest_prediction(self):
-        try:
-            return self.predictions.latest('created_at')
-        except Exception:
-            return None
+        return self.predictions.order_by('-created_at', '-id').first()
 
 
 class TrendDataPoint(models.Model):
@@ -98,6 +108,12 @@ class NewsArticle(models.Model):
     class Meta:
         ordering = ['-published_at']
         verbose_name = 'Artikel Berita'
+        indexes = [
+            models.Index(fields=['-published_at'], name='news_published_idx'),
+            models.Index(
+                fields=['topic', '-published_at'], name='news_topic_pub_idx'
+            ),
+        ]
     
     def __str__(self):
         return self.title[:80]

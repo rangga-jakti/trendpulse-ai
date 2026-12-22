@@ -2,14 +2,47 @@
 TrendPulse AI - Data Ingestion Services
 Fetches real data from Google Trends and NewsAPI
 """
+import hashlib
 import logging
+import random
 import time
 from datetime import datetime, timedelta
+
+from django.conf import settings
 from django.utils import timezone
 from django.utils.text import slugify
-from django.conf import settings
 
 logger = logging.getLogger(__name__)
+
+
+def unique_slug_for_keyword(keyword, exclude_pk=None):
+    """Slug for a keyword that cannot collide with another topic.
+
+    slugify() can return an empty string (keywords made only of
+    symbols or emoji) and different keywords can slugify to the same
+    value ("AI!" and "AI?"). Both used to raise IntegrityError on the
+    unique slug column during ingestion.
+    """
+    from apps.trends.models import TrendTopic
+
+    base = slugify(keyword)[:240] or 'topik'
+    slug = base
+    suffix = 2
+    while True:
+        clash = TrendTopic.objects.filter(slug=slug)
+        if exclude_pk is not None:
+            clash = clash.exclude(pk=exclude_pk)
+        if not clash.exists():
+            return slug
+        slug = f'{base}-{suffix}'
+        suffix += 1
+
+
+def ensure_aware(value):
+    """Attach the current timezone to naive datetimes from feeds."""
+    if value is not None and timezone.is_naive(value):
+        return timezone.make_aware(value, timezone.get_current_timezone())
+    return value
 
 
 class GoogleTrendsService:
@@ -43,7 +76,7 @@ class GoogleTrendsService:
                 traffic_el = item.find('ht:approx_traffic', ns)
                 news_items = item.findall('ht:news_item', ns)
 
-                if title_el is None:
+                if title_el is None or not (title_el.text or '').strip():
                     continue
 
                 keyword = title_el.text.strip()
@@ -56,7 +89,7 @@ class GoogleTrendsService:
                 news_titles = []
                 for ni in news_items[:3]:
                     ni_title = ni.find('ht:news_item_title', ns)
-                    if ni_title is not None:
+                    if ni_title is not None and ni_title.text:
                         news_titles.append(ni_title.text)
 
                 results.append({
@@ -76,8 +109,10 @@ class GoogleTrendsService:
 
     def _parse_traffic(self, traffic_str):
         """Parse traffic strings like '500+', '10K+', '1M+' to int"""
+        if not traffic_str:
+            return 0
         try:
-            s = traffic_str.replace('+', '').replace(',', '').strip().upper()
+            s = str(traffic_str).replace('+', '').replace(',', '').strip().upper()
             if 'M' in s:
                 return int(float(s.replace('M', '')) * 1_000_000)
             elif 'K' in s:
@@ -116,19 +151,23 @@ class GoogleTrendsService:
         return all_data
 
     def _simulate_historical(self, keyword, days=90):
-        """Generate plausible historical data when pytrends is unavailable"""
-        import numpy as np
-        from django.utils import timezone
-        from datetime import timedelta
+        """Plausible placeholder history when pytrends is unavailable.
 
+        Seeded from the keyword, so repeated runs produce the same
+        series. The previous version used hash() (randomized per
+        process) and unseeded numpy randomness, so the same topic
+        got a different history on every fetch.
+        """
+        seed = int(hashlib.md5(keyword.encode('utf-8')).hexdigest()[:8], 16)
+        rng = random.Random(seed)
         now = timezone.now()
         data = {}
-        base = 30 + (hash(keyword) % 40)
+        base = 30 + (seed % 40)
 
         for i in range(days, 0, -1):
             date = now - timedelta(days=i)
             date_key = date.replace(hour=0, minute=0, second=0, microsecond=0)
-            value = base * (1 + (days - i) / days * 0.8) + np.random.uniform(-5, 8)
+            value = base * (1 + (days - i) / days * 0.8) + rng.uniform(-5, 8)
             data[date_key] = max(0, min(100, value))
 
         return data
@@ -205,8 +244,12 @@ class NewsAPIService:
         return results
 
     def _make_request(self, endpoint, params):
+        if not self.api_key:
+            # No key configured: skip the request so the RSS fallback
+            # runs immediately instead of after a failed API call.
+            return None
         import requests
-        params['apiKey'] = self.api_key
+        params = {**params, 'apiKey': self.api_key}
         try:
             response = requests.get(f"{self.base_url}/{endpoint}", params=params, timeout=10)
             response.raise_for_status()
@@ -303,7 +346,12 @@ class TrendDataIngestionService:
 
         for trend in trending:
             keyword = trend['keyword']
-            slug = slugify(keyword)
+            existing = TrendTopic.objects.filter(keyword=keyword).first()
+            slug = (
+                existing.slug
+                if existing
+                else unique_slug_for_keyword(keyword)
+            )
 
             # Normalize traffic to 0-100 interest score
             raw_traffic = trend.get('approx_traffic', 0)
@@ -340,14 +388,21 @@ class TrendDataIngestionService:
                 }
             )
             
-            # Save time-series data points
-            for timestamp, value in kw_data.items():
-                if isinstance(value, (int, float)) and value > 0:
-                    TrendDataPoint.objects.get_or_create(
-                        topic=topic,
-                        timestamp=timestamp,
-                        defaults={'interest_value': float(value)}
-                    )
+            # Save time-series data points in one query. Existing
+            # (topic, timestamp) rows keep their first value.
+            points = [
+                TrendDataPoint(
+                    topic=topic,
+                    timestamp=ensure_aware(timestamp),
+                    interest_value=float(value),
+                )
+                for timestamp, value in kw_data.items()
+                if isinstance(value, (int, float)) and value > 0
+            ]
+            if points:
+                TrendDataPoint.objects.bulk_create(
+                    points, ignore_conflicts=True
+                )
             
             saved_count += 1
         
@@ -368,22 +423,24 @@ class TrendDataIngestionService:
                 article['_keyword'] = keyword
             all_articles.extend(articles)
 
+        topics_by_keyword = {
+            topic.keyword: topic
+            for topic in TrendTopic.objects.filter(keyword__in=keywords)
+        }
+
         for article in all_articles:
             if not article.get('url') or not article.get('title'):
                 continue
 
-            topic = None
-            kw = article.get('_keyword', '')
-            try:
-                topic = TrendTopic.objects.get(keyword=kw)
-            except TrendTopic.DoesNotExist:
-                pass
+            topic = topics_by_keyword.get(article.get('_keyword', ''))
 
             try:
                 published_at = article.get('publishedAt')
                 if published_at:
                     from dateutil import parser as dateparser
-                    published_at = dateparser.parse(published_at)
+                    published_at = ensure_aware(
+                        dateparser.parse(published_at)
+                    )
                 else:
                     published_at = timezone.now()
 
