@@ -35,6 +35,13 @@ class ViralityScore(models.Model):
     class Meta:
         ordering = ['-calculated_at']
         verbose_name = 'Skor Viralitas'
+        indexes = [
+            # Latest-score-per-topic lookups run on every list view.
+            models.Index(
+                fields=['topic', '-calculated_at'],
+                name='virality_topic_latest_idx',
+            ),
+        ]
     
     def __str__(self):
         return f"{self.topic.keyword}: {self.score:.1f}"
